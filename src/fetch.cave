@@ -1,0 +1,645 @@
+// Cave Fetch — a small synchronous HTTP/HTTPS client (ADR 0044), Cave's first
+// standalone Quarry package. The whole package is ordinary Cave: the request /
+// response logic and public API live here, over the built-in `http` transport
+// (`std/http.cave`), which is the one narrow place libcurl is bound. Per the
+// project constitution, a package is native Cave and foreign-library bindings
+// live in `std`; `http` is that binding. libcurl is linked only when a program
+// uses `http`, so depending on Cave Fetch pulls `-lcurl` in transitively while an
+// ordinary program needs no libcurl.
+//
+// First release: synchronous `get` and `post`, request headers and a byte body, a
+// response with an HTTP status and an owned byte body, a total timeout, and typed
+// errors for transport failures and timeouts. An HTTP status such as 404 is a
+// normal `Ok(Response)`; only a transport/timeout/too-large/bad-request failure is
+// an `Err`. The response body is bounded (8 MiB) by the transport.
+
+use std::Result
+use std::bytes_eq
+use http::perform
+use http::take_body
+use http::take_headers
+use http::url_resolve
+use http::url_origin
+use http::now_ms
+
+// A completed HTTP response: the status line's code and the (owned) body bytes.
+pub struct Response {
+    status: i32,
+    body: bytes,
+}
+
+// Why a request did not produce a response. An HTTP error *status* (e.g. 404) is
+// NOT one of these — it is a normal `Ok(Response)`.
+pub enum FetchError {
+    Transport, // DNS, connection, or TLS failure (including an untrusted cert)
+    Timeout,   // the request exceeded its timeout
+    TooLarge,  // the response exceeded the size limit
+    BadRequest, // the adapter could not start the request (e.g. out of memory)
+}
+
+// Per-request options. `ca` is a CA-bundle path for TLS (empty = the system's
+// default trust store); `insecure` skips TLS verification and exists for testing
+// against a self-signed certificate. `timeout_ms` is a total timeout (0 = none).
+pub struct Options {
+    timeout_ms: i64,
+    ca: bytes,
+    insecure: bool,
+}
+
+// A default `Options`: no timeout, default trust store, verification on.
+pub fn default_options() -> Options {
+    var ca: bytes = seq_new()
+    return Options { timeout_ms: 0, ca: ca, insecure: false }
+}
+
+// Decode a little-endian i32 at offset `o`. Values here are transport-controlled and
+// small (status < 1000, body length <= 8 MiB), so no overflow occurs.
+fn dec_i32_le(b: &bytes, o: i32) -> i32 {
+    return (b[o] as i32) + (b[o + 1] as i32) * 256 + (b[o + 2] as i32) * 65536 + (b[o + 3] as i32) * 16777216
+}
+
+fn err_of(rc: i64) -> FetchError {
+    let code = rc as i32
+    if code == 0 - 2 {
+        return FetchError::Timeout
+    }
+    if code == 0 - 3 {
+        return FetchError::TooLarge
+    }
+    if code == 0 - 4 {
+        return FetchError::BadRequest
+    }
+    return FetchError::Transport
+}
+
+// Pack request headers (`"Key: Value"` lines) into one NUL-separated buffer for
+// the adapter. A 0 byte inside a line cannot be represented (it is the
+// separator), so it is forwarded as a line feed: the transport rejects any header
+// line containing CR or LF before any I/O, so the request fails with
+// `BadRequest` instead of the line being split into two headers.
+fn pack_headers(headers: &[bytes]) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    while i < len(headers) {
+        let h = &headers[i]
+        var k = 0
+        while k < len(h) {
+            if h[k] == 0 {
+                push(out, 10)
+            } else {
+                push(out, h[k])
+            }
+            k = k + 1
+        }
+        push(out, 0)
+        i = i + 1
+    }
+    return out
+}
+
+// Copy a `&str` URL into an owned byte buffer for the transport.
+fn pack_url(url: &str) -> bytes {
+    var urlb: bytes = seq_new()
+    var i = 0
+    while i < len(url) {
+        push(urlb, url[i])
+        i = i + 1
+    }
+    return urlb
+}
+
+// A fresh 12-byte metadata buffer for `perform`.
+fn new_meta() -> bytes {
+    var meta: bytes = seq_new()
+    var m = 0
+    while m < 12 {
+        push(meta, 0)
+        m = m + 1
+    }
+    return meta
+}
+
+fn ins_flag(opts: &Options) -> i32 {
+    if opts.insecure {
+        return 1
+    }
+    return 0
+}
+
+// Fill `out` with `n` zero bytes so the transport can write into it.
+fn presize(out: &mut bytes, n: i32) {
+    var j = 0
+    while j < n {
+        push(out, 0)
+        j = j + 1
+    }
+}
+
+fn do_request(method: i32, url: &str, headers: &[bytes], body: &bytes, opts: &Options) -> Result<Response, FetchError> {
+    var urlb = pack_url(url)
+    var hdrs = pack_headers(headers)
+    var meta = new_meta()
+    let rc = perform(method, &urlb, &hdrs, body, &mut meta, opts.timeout_ms, &opts.ca, ins_flag(opts), 0)
+    if rc < 0 {
+        return Result::Err(err_of(rc))
+    }
+    let status = dec_i32_le(&meta, 0)
+    let blen = dec_i32_le(&meta, 4)
+    var bodyout: bytes = seq_new()
+    presize(&mut bodyout, blen)
+    let got = take_body(&mut bodyout)
+    return Result::Ok(Response { status: status, body: bodyout })
+}
+
+// Perform a synchronous GET. `headers` is a list of `"Key: Value"` lines.
+pub fn get(url: &str, headers: &[bytes], opts: &Options) -> Result<Response, FetchError> {
+    var empty: bytes = seq_new()
+    return do_request(0, url, headers, &empty, opts)
+}
+
+// Perform a synchronous POST with a byte body.
+pub fn post(url: &str, headers: &[bytes], body: &bytes, opts: &Options) -> Result<Response, FetchError> {
+    return do_request(1, url, headers, body, opts)
+}
+
+// ----- response accessors (the body is owned, so it is read by reference) -----
+
+pub fn status(r: &Response) -> i32 {
+    return r.status
+}
+
+pub fn body_len(r: &Response) -> i32 {
+    return len(r.body)
+}
+
+pub fn body_byte(r: &Response, i: i32) -> u8 {
+    return r.body[i]
+}
+
+// Append the response body to `out` (so a caller can take a copy without moving
+// it out of the response).
+pub fn copy_body(r: &Response, out: &mut bytes) {
+    var i = 0
+    while i < len(r.body) {
+        push(out, r.body[i])
+        i = i + 1
+    }
+}
+
+// Whether the response body equals `expected` byte for byte.
+pub fn body_eq(r: &Response, expected: &bytes) -> bool {
+    if len(r.body) != len(expected) {
+        return false
+    }
+    var i = 0
+    while i < len(r.body) {
+        if r.body[i] != expected[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ----- response headers: a separate OPT-IN API (ADR 0044) --------------------
+//
+// `get`/`post`/`Response` above are unchanged. To also read the final response's
+// headers, use `get_with_headers`/`post_with_headers`, which return an `Exchange`
+// — the status, the owned body, and the captured header block. Headers are kept
+// in received order with repeated fields preserved (e.g. `Set-Cookie`); field
+// names are looked up case-insensitively and values are returned as bytes. Header
+// storage is bounded separately from the body (64 KiB); exceeding it is `TooLarge`.
+
+// A response with its headers. The `raw` block is packed `name\0value\0` pairs in
+// order; use the `header_*` accessors rather than reading it directly.
+pub struct Exchange {
+    status: i32,
+    body: bytes,
+    raw: bytes,
+}
+
+// Core: perform one request (capturing headers) with the URL already packed and
+// an explicit timeout, so the redirect loop can pass a per-hop remaining budget.
+fn exchange_bytes(method: i32, urlb: &bytes, hdrs: &bytes, body: &bytes, timeout_ms: i64, ca: &bytes, insecure: i32) -> Result<Exchange, FetchError> {
+    var meta = new_meta()
+    let rc = perform(method, urlb, hdrs, body, &mut meta, timeout_ms, ca, insecure, 1)
+    if rc < 0 {
+        return Result::Err(err_of(rc))
+    }
+    let status = dec_i32_le(&meta, 0)
+    let blen = dec_i32_le(&meta, 4)
+    let hlen = dec_i32_le(&meta, 8)
+    var bodyout: bytes = seq_new()
+    presize(&mut bodyout, blen)
+    let gotb = take_body(&mut bodyout)
+    var rawout: bytes = seq_new()
+    presize(&mut rawout, hlen)
+    let goth = take_headers(&mut rawout)
+    return Result::Ok(Exchange { status: status, body: bodyout, raw: rawout })
+}
+
+fn do_exchange(method: i32, url: &str, headers: &[bytes], body: &bytes, opts: &Options) -> Result<Exchange, FetchError> {
+    var urlb = pack_url(url)
+    var hdrs = pack_headers(headers)
+    return exchange_bytes(method, &urlb, &hdrs, body, opts.timeout_ms, &opts.ca, ins_flag(opts))
+}
+
+// GET, also capturing the response headers.
+pub fn get_with_headers(url: &str, headers: &[bytes], opts: &Options) -> Result<Exchange, FetchError> {
+    var empty: bytes = seq_new()
+    return do_exchange(0, url, headers, &empty, opts)
+}
+
+// POST with a byte body, also capturing the response headers.
+pub fn post_with_headers(url: &str, headers: &[bytes], body: &bytes, opts: &Options) -> Result<Exchange, FetchError> {
+    return do_exchange(1, url, headers, body, opts)
+}
+
+// ----- Exchange accessors (status + body) ------------------------------------
+
+pub fn ex_status(e: &Exchange) -> i32 {
+    return e.status
+}
+
+pub fn ex_body_len(e: &Exchange) -> i32 {
+    return len(e.body)
+}
+
+pub fn ex_body_byte(e: &Exchange, i: i32) -> u8 {
+    return e.body[i]
+}
+
+pub fn ex_copy_body(e: &Exchange, out: &mut bytes) {
+    var i = 0
+    while i < len(e.body) {
+        push(out, e.body[i])
+        i = i + 1
+    }
+}
+
+pub fn ex_body_eq(e: &Exchange, expected: &bytes) -> bool {
+    if len(e.body) != len(expected) {
+        return false
+    }
+    var i = 0
+    while i < len(e.body) {
+        if e.body[i] != expected[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ----- header accessors ------------------------------------------------------
+
+fn lc(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+// Case-insensitive equality of a byte buffer and a `&str`.
+fn ieq_bytes_str(b: &bytes, s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if lc(b[i]) != lc(s[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Append NUL-separated segment index `seg` of `raw` to `out`. Returns whether the
+// segment exists. (Segment 2*f is field f's name; 2*f+1 is its value.)
+fn raw_segment(raw: &bytes, seg: i32, out: &mut bytes) -> bool {
+    var cur = 0
+    var start = 0
+    var i = 0
+    while i < len(raw) {
+        if raw[i] == 0 {
+            if cur == seg {
+                var k = start
+                while k < i {
+                    push(out, raw[k])
+                    k = k + 1
+                }
+                return true
+            }
+            cur = cur + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// The number of header fields (in received order, duplicates included).
+pub fn header_count(e: &Exchange) -> i32 {
+    var nuls = 0
+    var i = 0
+    while i < len(e.raw) {
+        if e.raw[i] == 0 {
+            nuls = nuls + 1
+        }
+        i = i + 1
+    }
+    return nuls / 2
+}
+
+// Append field `f`'s name to `out`. Returns whether the field exists.
+pub fn header_name_at(e: &Exchange, f: i32, out: &mut bytes) -> bool {
+    return raw_segment(&e.raw, f * 2, &mut *out)
+}
+
+// Append field `f`'s value (bytes) to `out`. Returns whether the field exists.
+pub fn header_value_at(e: &Exchange, f: i32, out: &mut bytes) -> bool {
+    return raw_segment(&e.raw, f * 2 + 1, &mut *out)
+}
+
+// Whether field `f`'s name case-insensitively equals `name`. Lets a caller walk
+// all fields and collect repeated ones (e.g. every `Set-Cookie`).
+pub fn header_name_is(e: &Exchange, f: i32, name: &str) -> bool {
+    var nm: bytes = seq_new()
+    let g = header_name_at(e, f, &mut nm)
+    return ieq_bytes_str(&nm, name)
+}
+
+// Case-insensitive lookup of the FIRST field named `name`: appends its value to
+// `out` and returns true, else returns false.
+pub fn header_get(e: &Exchange, name: &str, out: &mut bytes) -> bool {
+    let cnt = header_count(e)
+    var f = 0
+    while f < cnt {
+        if header_name_is(e, f, name) {
+            let v = header_value_at(e, f, &mut *out)
+            return true
+        }
+        f = f + 1
+    }
+    return false
+}
+
+// Whether any field is named `name` (case-insensitive).
+pub fn has_header(e: &Exchange, name: &str) -> bool {
+    let cnt = header_count(e)
+    var f = 0
+    while f < cnt {
+        if header_name_is(e, f, name) {
+            return true
+        }
+        f = f + 1
+    }
+    return false
+}
+
+// ----- opt-in redirects for GET (ADR 0045) -----------------------------------
+//
+// `get`/`get_with_headers` above never follow redirects — a 3xx is returned
+// as-is. `get_redirecting` opts in: it follows up to `max_hops` **same-origin**
+// HTTP(S) redirects, resolving relative `Location` values, under ONE timeout
+// budget (`opts.timeout_ms`) for the whole chain. The policy — hop count,
+// same-origin check, budget — is here in Cave; the URL resolution and the clock
+// are narrow `std` primitives. A cross-origin redirect, a missing/unresolvable
+// `Location`, or the hop limit stops the chain and returns the current 3xx
+// response (no request is made to a cross-origin target). POST redirects are
+// deferred until method/body-replay rules are specified.
+
+// Copy `src[0..n]` into a fresh buffer (trim a pre-sized output to its real len).
+fn trim_copy(src: &bytes, n: i32) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    while i < n {
+        push(out, src[i])
+        i = i + 1
+    }
+    return out
+}
+
+// Whether `a` and `b` have the same origin (scheme + host + port). An
+// unparseable URL is treated as not-same-origin (conservative: do not follow).
+fn same_origin(a: &bytes, b: &bytes) -> bool {
+    var oa: bytes = seq_new()
+    presize(&mut oa, 512)
+    let na = url_origin(a, &mut oa)
+    var ob: bytes = seq_new()
+    presize(&mut ob, 512)
+    let nb = url_origin(b, &mut ob)
+    if na < 0 || nb < 0 {
+        return false
+    }
+    let ta = trim_copy(&oa, na as i32)
+    let tb = trim_copy(&ob, nb as i32)
+    return bytes_eq(&ta, &tb)
+}
+
+// GET, following up to `max_hops` same-origin redirects under one timeout budget.
+// A non-HTTP(S) or unparseable *starting* URL is an invalid request
+// (`BadRequest`) — the shared `std/http` transport rejects it before any I/O (the
+// scheme allowlist, enforced for every entry point) — which is distinct from a
+// redirect the policy declines to follow (a cross-origin target or a scheme
+// change, including an HTTPS->HTTP downgrade), which returns the 3xx response and
+// makes no request to the target.
+pub fn get_redirecting(url: &str, headers: &[bytes], opts: &Options, max_hops: i32) -> Result<Exchange, FetchError> {
+    var hdrs = pack_headers(headers)
+    var cur = pack_url(url)
+    var empty: bytes = seq_new()
+    let ins = ins_flag(opts)
+    let start = now_ms()
+    var hops = 0
+    var go = true
+    while go {
+        var remaining: i64 = 0
+        if opts.timeout_ms > 0 {
+            let elapsed = now_ms() - start
+            remaining = opts.timeout_ms - elapsed
+            if remaining <= 0 {
+                return Result::Err(FetchError::Timeout)
+            }
+        }
+        match exchange_bytes(0, &cur, &hdrs, &empty, remaining, &opts.ca, ins) {
+            Ok(e) => {
+                let st = ex_status(&e)
+                if st < 300 || st >= 400 {
+                    return Result::Ok(e) // a final (non-redirect) response
+                }
+                if hops >= max_hops {
+                    return Result::Ok(e) // hop limit reached: hand back the 3xx
+                }
+                var loc: bytes = seq_new()
+                let kloc = "location"
+                if !header_get(&e, &kloc, &mut loc) {
+                    return Result::Ok(e) // a 3xx without Location: unfollowable
+                }
+                var tgtbuf: bytes = seq_new()
+                presize(&mut tgtbuf, 2048)
+                let rn = url_resolve(&cur, &loc, &mut tgtbuf)
+                if rn < 0 {
+                    return Result::Ok(e) // bad/overlong Location: hand back the 3xx
+                }
+                let target = trim_copy(&tgtbuf, rn as i32)
+                if !same_origin(&cur, &target) {
+                    return Result::Ok(e) // cross-origin: blocked, no request made
+                }
+                cur = target // follow (drops the old URL)
+                hops = hops + 1
+            }
+            Err(er) => {
+                return Result::Err(er)
+            }
+        }
+    }
+    return Result::Err(FetchError::Transport) // unreachable; the loop always returns
+}
+
+// ----- opt-in POST redirects (ADR 0046) --------------------------------------
+//
+// Plain `post` never follows redirects. `post_redirecting` opts in with
+// status-specific rules (reusing GET's same-origin check, hop limit, and
+// whole-chain timeout budget):
+//   301, 302 -> return the redirect response (the caller decides).
+//   303      -> follow with GET, dropping the body and its body-related headers.
+//   307, 308 -> follow with POST, replaying the exact original body bytes.
+// Other 3xx (300/304/305/306) are returned. A cross-origin target, a missing or
+// unresolvable Location, or the hop limit stops the chain and returns the current
+// 3xx — and the target is not contacted. WARNING: following 307/308 sends the
+// POST body AGAIN to the (same-origin) redirect target.
+
+// Case-insensitive equality of `src[lo..hi)` and `s`.
+fn range_ieq(src: &bytes, lo: i32, hi: i32, s: &str) -> bool {
+    if hi - lo != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(s) {
+        if lc(src[lo + i]) != lc(s[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Whether the packed header line `src[lo..hi)` is a body-related header, by its
+// name before the colon (case-insensitive). When the POST body is discarded on a
+// 303 -> GET, Fetch removes exactly these request headers: `Content-Type`,
+// `Content-Length`, `Transfer-Encoding`, and `Expect`. All other headers are kept.
+fn is_body_header(src: &bytes, lo: i32, hi: i32) -> bool {
+    var c = lo
+    while c < hi && src[c] != 58 {
+        c = c + 1
+    }
+    let ct = "content-type"
+    let cl = "content-length"
+    let te = "transfer-encoding"
+    let ex = "expect"
+    return range_ieq(src, lo, c, &ct) || range_ieq(src, lo, c, &cl) || range_ieq(src, lo, c, &te) || range_ieq(src, lo, c, &ex)
+}
+
+// A copy of the packed headers with body-related headers removed (for 303 -> GET).
+fn drop_body_headers(src: &bytes) -> bytes {
+    var out: bytes = seq_new()
+    let n = len(src)
+    var i = 0
+    var start = 0
+    while i < n {
+        if src[i] == 0 {
+            if !is_body_header(src, start, i) {
+                var k = start
+                while k < i {
+                    push(out, src[k])
+                    k = k + 1
+                }
+                push(out, 0)
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// POST, following redirects per the status rules above (opt-in).
+pub fn post_redirecting(url: &str, headers: &[bytes], body: &bytes, opts: &Options, max_hops: i32) -> Result<Exchange, FetchError> {
+    var cur = pack_url(url)
+    var curhdrs = pack_headers(headers)
+    let ins = ins_flag(opts)
+    let start = now_ms()
+    var hops = 0
+    var is_post = true
+    var go = true
+    while go {
+        var remaining: i64 = 0
+        if opts.timeout_ms > 0 {
+            let elapsed = now_ms() - start
+            remaining = opts.timeout_ms - elapsed
+            if remaining <= 0 {
+                return Result::Err(FetchError::Timeout)
+            }
+        }
+        var method = 1
+        if !is_post {
+            method = 0
+        }
+        // The body is passed through, but the transport ignores it for GET
+        // (method 0 sets no POST fields), so a 303 -> GET sends no body.
+        match exchange_bytes(method, &cur, &curhdrs, body, remaining, &opts.ca, ins) {
+            Ok(e) => {
+                let st = ex_status(&e)
+                if st < 300 || st >= 400 {
+                    return Result::Ok(e)
+                }
+                if hops >= max_hops {
+                    return Result::Ok(e)
+                }
+                var follow = false
+                if st == 303 {
+                    follow = true
+                }
+                if st == 307 {
+                    follow = true
+                }
+                if st == 308 {
+                    follow = true
+                }
+                if (st == 301 || st == 302) && !is_post {
+                    follow = true // a GET hop (after a 303) follows 301/302
+                }
+                if !follow {
+                    return Result::Ok(e) // 301/302 on POST, or other 3xx: return it
+                }
+                var loc: bytes = seq_new()
+                let kloc = "location"
+                if !header_get(&e, &kloc, &mut loc) {
+                    return Result::Ok(e)
+                }
+                var tgtbuf: bytes = seq_new()
+                presize(&mut tgtbuf, 2048)
+                let rn = url_resolve(&cur, &loc, &mut tgtbuf)
+                if rn < 0 {
+                    return Result::Ok(e)
+                }
+                let target = trim_copy(&tgtbuf, rn as i32)
+                if !same_origin(&cur, &target) {
+                    return Result::Ok(e) // cross-origin: blocked, no request made
+                }
+                cur = target
+                hops = hops + 1
+                if st == 303 {
+                    is_post = false
+                    let nh = drop_body_headers(&curhdrs)
+                    curhdrs = nh
+                }
+            }
+            Err(er) => {
+                return Result::Err(er)
+            }
+        }
+    }
+    return Result::Err(FetchError::Transport) // unreachable; the loop always returns
+}
